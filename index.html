@@ -146,7 +146,7 @@
   <p>A web page can't move files on your PC, so this gives you a short PowerShell script that <b>moves</b> (never deletes) the selected files into a folder on your Desktop, keeping their subfolders.</p>
   <ol>
     <li><b>Close The Sims 4</b> first.</li>
-    <li>Click <b>Copy script</b>. Open the Start menu, type <b>PowerShell</b>, open it, right-click inside the window to paste, then press <b>Enter</b>.</li>
+    <li>Click <b>Copy script</b>. Open the Start menu, type <b>PowerShell</b>, open it, right-click inside the window to paste, then press <b>Enter</b>. If you still see <code>&gt;&gt;</code> at the bottom, press Enter once more — that means PowerShell is waiting to run the last block.</li>
     <li>Launch the game and test. All good? Delete the quarantine folder whenever you like. Something missing? Drag the quarantine folder's contents back into Mods (or run the undo script).</li>
     <li>Tip: also delete <code>localthumbcache.package</code> in your The Sims 4 folder to clear the cache.</li>
   </ol>
@@ -202,7 +202,7 @@ const Core = (() => {
     const count = dv.getUint32(36, true);
     const indexSize = dv.getUint32(44, true);
     const indexPos = dv.getUint32(64, true) || dv.getUint32(40, true);
-    if (count === 0) return { ok: true, count: 0, keys: [], types: {} };
+    if (count === 0) return { ok: true, count: 0, keys: [], fps: [], types: {} };
     if (indexPos + indexSize > file.size || indexSize < 4)
       return { ok: false, error: 'Package index is cut off — incomplete download, re-download it' };
     const idx = await readSlice(file, indexPos, indexSize);
@@ -215,20 +215,20 @@ const Core = (() => {
       const cType = flags & 1 ? u32() : null;
       const cGroup = flags & 2 ? u32() : null;
       const cHi = flags & 4 ? u32() : null;
-      const keys = []; const types = {}; let badData = 0;
+      const keys = []; const fps = []; const types = {}; let badData = 0;
       for (let i = 0; i < count; i++) {
         const type = cType ?? u32(); const group = cGroup ?? u32(); const hi = cHi ?? u32(); const lo = u32();
-        const pos = u32(); let size = u32(); u32(); // mem size
+        const pos = u32(); let size = u32(); const mem = u32();
         let comp = 0;
         if (size & 0x80000000) { comp = u16(); u16(); }
         size &= 0x7fffffff;
         if (comp === 0xFFE0) continue; // deleted record
         if (pos + size > file.size) badData++;
-        keys.push(hex8(type) + ':' + hex8(group) + ':' + hex8(hi) + hex8(lo));
+        keys.push(hex8(type) + ':' + hex8(group) + ':' + hex8(hi) + hex8(lo)); fps.push((size & 0x7fffffff) + ':' + mem);
         types[type] = (types[type] || 0) + 1;
       }
       if (badData) return { ok: false, error: `${badData} resource(s) point past the end of the file — corrupt or truncated` };
-      return { ok: true, count: keys.length, keys, types };
+      return { ok: true, count: keys.length, keys, fps, types };
     } catch (e) {
       return { ok: false, error: 'Package index is unreadable — corrupt file' };
     }
@@ -363,7 +363,7 @@ const Core = (() => {
     for (const f of uniq) if (f.pkg?.ok && f.pkg.count) {
       const sig = f.pkg.keys.slice().sort().join('|'); (bySig.get(sig) || bySig.set(sig, []).get(sig)).push(f);
     }
-    for (const g of bySig.values()) for (let i = 1; i < g.length; i++) union(g[0].id, g[i].id, 'Identical contents (same resources), different file');
+    for (const g of bySig.values()) for (let i = 1; i < g.length; i++) union(g[0].id, g[i].id, 'Same resources in both files (another copy or alternate option of one mod)');
     // c) script mods containing the same Python modules
     const byMods = new Map();
     for (const f of uniq) if (f.script?.ok) { const sig = f.script.modules.slice().sort().join('|'); (byMods.get(sig) || byMods.set(sig, []).get(sig)).push(f); }
@@ -390,17 +390,19 @@ const Core = (() => {
     // ---- resource overlaps: merged-package containment + override conflicts ----
     onProgress({ phase: 'Checking for overlapping resources', done: 0, total: 1 });
     const keyMap = new Map();
-    for (const f of uniq) if (f.pkg?.ok) for (const k of f.pkg.keys) { const l = keyMap.get(k); if (l) l.push(f.id); else keyMap.set(k, [f.id]); }
+    for (const f of uniq) if (f.pkg?.ok) f.pkg.keys.forEach((k, i) => { const e = [f.id, f.pkg.fps[i]]; const l = keyMap.get(k); if (l) l.push(e); else keyMap.set(k, [e]); });
     const pairs = new Map();
-    for (const [k, ids] of keyMap) {
-      if (ids.length < 2 || ids.length > 30) continue;
-      for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) {
-        if (ids[i] === ids[j]) continue;
-        const pk = ids[i] < ids[j] ? ids[i] + '-' + ids[j] : ids[j] + '-' + ids[i];
-        let p = pairs.get(pk); if (!p) pairs.set(pk, p = { n: 0, keys: [] });
-        p.n++; if (p.keys.length < 6) p.keys.push(k);
+    for (const [k, es] of keyMap) {
+      if (es.length < 2 || es.length > 30) continue;
+      for (let i = 0; i < es.length; i++) for (let j = i + 1; j < es.length; j++) {
+        const [x, fx] = es[i], [y, fy] = es[j];
+        if (x === y) continue;
+        const pk = x < y ? x + '-' + y : y + '-' + x;
+        let p = pairs.get(pk); if (!p) pairs.set(pk, p = { n: 0, diff: 0, keys: [] });
+        p.n++; if (fx !== fy) p.diff++; if (p.keys.length < 6) p.keys.push(k);
       }
     }
+    const prefix = (f) => { const w = f.name.toLowerCase().split(/[_\-\s.]+/)[0]; return w.length >= 3 ? w : null; };
     const sameGroup = (a, b) => par.has(a) && par.has(b) && find(a) === find(b);
     const contained = [], conflicts = [];
     for (const [pk, p] of pairs) {
@@ -408,12 +410,14 @@ const Core = (() => {
       if (sameGroup(a, b)) continue;
       const A = files[a], B = files[b];
       const small = A.pkg.count <= B.pkg.count ? A : B, big = small === A ? B : A;
-      if (p.n === small.pkg.count && small.pkg.count < big.pkg.count) {
+      // Only a true duplicate if every shared resource has the same content, not just the same ID.
+      if (p.n === small.pkg.count && small.pkg.count < big.pkg.count && p.diff === 0) {
         contained.push({ inner: small.id, outer: big.id, n: p.n });
       } else {
         const types = {}; for (const k of p.keys) { const t = parseInt(k.slice(0, 8), 16); types[typeName(t)] = 1; }
         const tuning = p.keys.some((k) => !CC_TYPES.has(parseInt(k.slice(0, 8), 16)));
-        conflicts.push({ a, b, n: p.n, types: Object.keys(types), level: tuning ? 'high' : 'medium', kind: 'package' });
+        const sameMod = prefix(A) && prefix(A) === prefix(B);
+        conflicts.push({ a, b, n: p.n, types: Object.keys(types), level: sameMod ? 'low' : tuning ? 'high' : 'medium', kind: sameMod ? 'internal' : 'package' });
       }
     }
     // script module conflicts between different script mods
@@ -426,7 +430,7 @@ const Core = (() => {
       p.n++; if (p.keys.length < 4) p.keys.push(m);
     }
     for (const [pk, p] of spairs) { const [a, b] = pk.split('-').map(Number); conflicts.push({ a, b, n: p.n, types: p.keys, level: 'high', kind: 'script' }); }
-    conflicts.sort((x, y) => (x.level === 'high' ? 0 : 1) - (y.level === 'high' ? 0 : 1) || y.n - x.n);
+    const lr = { high: 0, medium: 1, low: 2 }; conflicts.sort((x, y) => lr[x.level] - lr[y.level] || y.n - x.n);
     const containedIds = new Map(contained.map((c) => [c.inner, c.outer]));
 
     // ---- outdated ----
@@ -480,6 +484,10 @@ const Core = (() => {
     });
     return u8;
   }
+  function makePackageSized(keys) { // same IDs, different content size (an intentional override)
+    const u8 = makePackage(keys); const dv = new DataView(u8.buffer); const idx = dv.getUint32(64, true) + 4;
+    keys.forEach((_, i) => dv.setUint32(idx + i * 32 + 24, 999, true)); return u8;
+  }
   function makeZip(names) {
     const enc = new TextEncoder(); const local = [], central = []; let off = 0;
     for (const nm of names) {
@@ -525,6 +533,8 @@ const Core = (() => {
       F('Mods/Downloads/new_hair_set.zip', new Blob(['PK']), '2026-11-20'),
       F('Mods/CC/broken_download.package', new Blob([new Uint8Array(40)]), '2026-11-15'),
       F('Mods/CC/sims3_sofa.package', makePackage([[0x319E4F1D, 0, 0, 9]], { minor: 0 }), '2013-05-05'),
+      F('Mods/SCCO 6.6.2/SCCO_Main.package', makePackage([[0x03B33DDF, 0, 0, 0x901], [0x03B33DDF, 0, 0, 0x902], [0x03B33DDF, 0, 0, 0x903]]), '2026-11-01'),
+      F('Mods/SCCO 6.6.2/Features/SCCO_EP07_DessertAsBaking.package', makePackageSized([[0x03B33DDF, 0, 0, 0x902]]), '2026-11-01'),
       F('Mods/Resource.cfg', new Blob(['Priority 500']), '2014-09-02'),
     ];
   }
@@ -666,7 +676,7 @@ if (typeof module !== 'undefined') module.exports = Core;
     },
     merged() {
       if (!R.contained.length) return none('No unmerged files duplicated inside merged packages.');
-      return `<p class="explain">Every resource in these files is also inside a bigger (merged) package, so you have the same CC twice. The smaller file is pre-selected; keep it instead if you'd rather unmerge.</p>` +
+      return `<p class="explain">Every resource in these files, with identical content, is also inside a bigger (merged) package, so you have the same thing twice. The smaller file is pre-selected; keep it instead if you'd rather unmerge.</p>` +
         R.contained.slice(0, CAP).map((c) => `<div class="group"><h3>Contained in ${esc(R.files[c.outer].name)} (${c.n} resource${c.n > 1 ? 's' : ''})</h3>
           ${item(c.inner, { pill: 'medium', note: 'Duplicate of content inside the merged file' })}${item(c.outer, { keep: true, note: `Merged package — ${R.files[c.outer].pkg.count.toLocaleString()} resources` })}</div>`).join('') + capNote(R.contained.length);
     },
@@ -679,7 +689,7 @@ if (typeof module !== 'undefined') module.exports = Core;
       if (!R.conflicts.length) return none('No mods overriding each other.');
       return `<p class="explain">These pairs change the exact same game data (same tuning, interaction, or asset). Only one version wins, so one mod silently doesn't work — or things break. Often intentional for default replacements; otherwise pick one. Nothing is pre-selected.</p>` +
         R.conflicts.slice(0, CAP).map((c) => `<div class="group"><h3><span class="pill p-${c.level}">${c.level}</span>
-          ${c.kind === 'script' ? `Both include the same Python module(s): <code>${esc(c.types.join(', '))}</code>` : `${c.n.toLocaleString()} shared resource(s): ${esc(c.types.join(', '))}`}</h3>
+          ${c.kind === 'internal' ? `Optional override inside the same mod (usually intentional) — ${c.n.toLocaleString()} resource(s): ${esc(c.types.join(', '))}` : c.kind === 'script' ? `Both include the same Python module(s): <code>${esc(c.types.join(', '))}</code>` : `${c.n.toLocaleString()} shared resource(s): ${esc(c.types.join(', '))}`}</h3>
           ${item(c.a)}${item(c.b)}</div>`).join('') + capNote(R.conflicts.length);
     },
     problems() {
@@ -707,9 +717,19 @@ if (typeof module !== 'undefined') module.exports = Core;
     return [
       `# Sims 4 Mod Scanner — ${undo ? 'UNDO: moves quarantined files back into Mods' : 'moves selected files OUT of Mods (nothing is deleted)'}`,
       `# Generated ${new Date().toLocaleString()} · ${files.length} file(s). Close The Sims 4 before running.`,
-      `$Mods = "${mods}"`, `$Quarantine = "${q}"`,
+      `$Quarantine = "${q}"`,
+      `$tail = 'Electronic Arts\\The Sims 4\\Mods'`,
+      `# Every place a Mods folder commonly lives (OneDrive moves Documents) — the script uses the one that actually has these files`,
+      `$cands = @("${mods}", (Join-Path ([Environment]::GetFolderPath('MyDocuments')) $tail), "$env:USERPROFILE\\Documents\\$tail", "$env:USERPROFILE\\OneDrive\\Documents\\$tail") | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique`,
       `$files = @(`, files.map((f) => '  ' + psq(f)).join(',\r\n'), `)`,
-      `if (-not (Test-Path -LiteralPath $Mods)) { Write-Host "Mods folder not found: $Mods  (fix the path in Scan settings)" -ForegroundColor Red } else {`,
+      undo ? `$Mods = $cands | Select-Object -First 1; $best = $files.Count`
+           : `$Mods = $null; $best = 0; foreach ($c in $cands) { $n = @($files | Where-Object { Test-Path -LiteralPath (Join-Path $c $_) }).Count; if ($n -gt $best) { $best = $n; $Mods = $c } }`,
+      `if (-not $Mods) {`,
+      `  Write-Host "None of these files were found in any Mods folder. Checked:" -ForegroundColor Red; $cands | ForEach-Object { Write-Host "  $_" }`,
+      `  if (Test-Path -LiteralPath $Quarantine) { Write-Host "They may already have been moved to: $Quarantine" -ForegroundColor Yellow }`,
+      `  Write-Host "If your Mods folder is somewhere else, put its full path in Scan settings and copy the script again."`,
+      `} else {`,
+      `Write-Host "Using Mods folder: $Mods ($best of $($files.Count) files found there)" -ForegroundColor Cyan`,
       `$moved = 0`,
       `foreach ($rel in $files) {`,
       undo ? `  $src = Join-Path $Quarantine $rel; $dst = Join-Path $Mods $rel` : `  $src = Join-Path $Mods $rel; $dst = Join-Path $Quarantine $rel`,
@@ -720,7 +740,7 @@ if (typeof module !== 'undefined') module.exports = Core;
       `}`,
       `Write-Host "Done. Moved $moved of $($files.Count) file(s)." -ForegroundColor Green`,
       undo ? '' : `Write-Host "Quarantine folder: $Quarantine"`,
-      `}`,
+      `}`, '', '',
     ].join('\r\n');
   }
   $('clean').onclick = () => { $('psPreview').textContent = psScript(false); $('modal').style.display = 'flex'; };
